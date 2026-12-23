@@ -25,6 +25,11 @@ include = [
 [[test]]
 name = "runner"
 
+[[bench]]
+name = "annotate_bench"
+harness = false
+required-features = ["git"]
+
 [dependencies]
 async-trait = { workspace = true }
 blake2 = { workspace = true }
@@ -61,6 +66,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dunce = { workspace = true }
 eyre = { workspace = true }
 hegeltest = { workspace = true }
@@ -69,6 +75,7 @@ insta = { workspace = true }
 num_cpus = { workspace = true }
 pollster = { workspace = true }
 pretty_assertions = { workspace = true }
+rand_chacha = { workspace = true }
 rustversion = { workspace = true }
 test-case = { workspace = true }
 testutils = { workspace = true }
