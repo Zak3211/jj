@@ -445,15 +445,53 @@ async fn process_commits(
     // parents can be loaded concurrently.
     let mut lookahead: VecDeque<GraphNode<CommitId>> = VecDeque::new();
     let mut reachable = HashSet::new();
+    // EXPERIMENT: commits whose parents all lack the file ("terminal"). Lines
+    // reaching such a commit can only originate there, so they are attributed
+    // as soon as they arrive and the commit never has to be pulled from the
+    // graph stream. Pulling it would make the graph walk scan every ancestor
+    // looking for an earlier commit touching the file.
+    let mut terminal: HashMap<CommitId, bool> = HashMap::new();
+    // Sources whose lines were left unresolved by a missing edge. They are
+    // outside the revset, so they will never be pulled.
+    let mut unresolved: HashSet<CommitId> = HashSet::new();
+
+    // The starting commits may themselves be terminal (e.g. the file was
+    // created in the head commit).
+    let starting_ids: Vec<CommitId> = state
+        .commit_source_map
+        .iter()
+        .filter(|(_, source)| !source.line_map.is_empty())
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in starting_ids {
+        if parents_lack_file(repo.store(), &id, file_name).await? {
+            terminal.insert(id.clone(), true);
+            let source = state.commit_source_map.get_mut(&id).unwrap();
+            for (current_line_number, starting_line_number) in source.line_map.drain(..) {
+                state.original_line_map[starting_line_number] = Ok(LineOrigin {
+                    commit: source.commit.clone(),
+                    line_number: current_line_number,
+                });
+            }
+            state.num_empty_sources += 1;
+        }
+    }
+
     loop {
-        while lookahead.is_empty()
-            || (lookahead.len() < concurrency && prefetcher.num_wanted() < concurrency)
+        while needs_more_nodes(state, &lookahead, &reachable, &terminal, &unresolved)
+            && (lookahead.is_empty()
+                || (lookahead.len() < concurrency && prefetcher.num_wanted() < concurrency))
         {
             let Some((commit_id, edges)) = nodes.try_next().await? else {
                 break;
             };
             if state.has_lines(&commit_id) || reachable.contains(&commit_id) {
                 for edge in &edges {
+                    if !edge.is_missing() && !terminal.contains_key(&edge.target) {
+                        let is_terminal =
+                            parents_lack_file(repo.store(), &edge.target, file_name).await?;
+                        terminal.insert(edge.target.clone(), is_terminal);
+                    }
                     reachable.insert(edge.target.clone());
                     // Parents already in the map don't need to be loaded.
                     if !state.commit_source_map.contains_key(&edge.target) {
@@ -466,7 +504,15 @@ async fn process_commits(
         let Some((commit_id, edge_list)) = lookahead.pop_front() else {
             break;
         };
-        process_commit(&mut prefetcher, state, &commit_id, &edge_list).await?;
+        process_commit(
+            &mut prefetcher,
+            state,
+            &commit_id,
+            &edge_list,
+            &terminal,
+            &mut unresolved,
+        )
+        .await?;
         debug_assert_eq!(
             state.num_empty_sources,
             state
@@ -488,6 +534,41 @@ async fn process_commits(
     Ok(())
 }
 
+/// Whether the file is absent from every parent of `commit_id`.
+async fn parents_lack_file(
+    store: &Arc<Store>,
+    commit_id: &CommitId,
+    file_path: &RepoPath,
+) -> BackendResult<bool> {
+    let commit = store.get_commit_async(commit_id).await?;
+    for parent in commit.parents().await? {
+        if !parent.tree().path_value(file_path).await?.is_absent() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a commit that hasn't been pulled from the graph stream yet may
+/// still have lines to propagate, so the stream has to be advanced.
+fn needs_more_nodes(
+    state: &AnnotationState,
+    lookahead: &VecDeque<GraphNode<CommitId>>,
+    reachable: &HashSet<CommitId>,
+    terminal: &HashMap<CommitId, bool>,
+    unresolved: &HashSet<CommitId>,
+) -> bool {
+    let pulled = |id: &CommitId| lookahead.iter().any(|(node_id, _)| node_id == id);
+    let has_pending_lines = state
+        .commit_source_map
+        .iter()
+        .any(|(id, source)| !source.line_map.is_empty() && !unresolved.contains(id) && !pulled(id));
+    let has_pending_reachable = reachable
+        .iter()
+        .any(|id| terminal.get(id) != Some(&true) && !pulled(id));
+    has_pending_lines || has_pending_reachable
+}
+
 /// For a given commit, for each parent, we compare the version in the parent
 /// tree with the current version, updating the mappings for any lines in
 /// common. If the parent doesn't have the file, we skip it.
@@ -496,6 +577,8 @@ async fn process_commit(
     state: &mut AnnotationState,
     current_commit_id: &CommitId,
     edges: &[GraphEdge<CommitId>],
+    terminal: &HashMap<CommitId, bool>,
+    unresolved: &mut HashSet<CommitId>,
 ) -> Result<(), BackendError> {
     let Some(mut current_source) = state.commit_source_map.remove(current_commit_id) else {
         return Ok(());
@@ -550,6 +633,16 @@ async fn process_commit(
         } else {
             itertools::merge(parent_source.line_map.iter().copied(), new_parent_line_map).collect()
         };
+        if !parent_edge.is_missing() && terminal.get(parent_commit_id) == Some(&true) {
+            // The file doesn't exist before the parent, so lines that reach it
+            // originate there. Attribute them now; the parent stays empty.
+            for (parent_line_number, starting_line_number) in parent_source.line_map.drain(..) {
+                state.original_line_map[starting_line_number] = Ok(LineOrigin {
+                    commit: parent_source.commit.clone(),
+                    line_number: parent_line_number,
+                });
+            }
+        }
         if parent_source.line_map.is_empty() {
             continue;
         }
@@ -557,6 +650,7 @@ async fn process_commit(
             state.num_empty_sources -= 1;
         }
         if parent_edge.is_missing() {
+            unresolved.insert(parent_commit_id.clone());
             // If an omitted parent had the file, leave these lines unresolved.
             // The origin of the unresolved lines is represented as
             // Err(LineOrigin { parent_commit, parent_line_number }).
